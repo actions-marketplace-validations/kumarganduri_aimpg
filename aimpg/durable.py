@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from aimpg.gitkept import DAY, GitError, KeptChecker, load_commits
+from aimpg.gone import Moves, deletions
 
 MATURE_AFTER = 30 * DAY
 REWORK_SHARE = 0.30
@@ -56,6 +57,26 @@ class Judged:
 
     def first_judgeable(self) -> float | None:
         return min((r["ts"] for r in self.too_new), default=None)
+
+
+def said_done(judged: Judged) -> dict:
+    """How often "done" was true: the agent's closing statement after each commit (ledger "said",
+    read by logs.said_of) against what became of the commit 30 days on.
+
+    Per statement ("done", "not_done", "none"): how many judged commits, and how many of those did
+    not last, by reason. `unread` are judged commits whose closing message aimpg never read (made
+    before it recorded this, or not by a Claude Code commit call); `waiting` are commits with a
+    statement that are still too new to judge."""
+    fate = [("reverted", judged.reverted), ("reworked", judged.reworked), ("never shipped", judged.not_kept)]
+    out: dict = {"unread": sum(1 for r in judged.judged if not r.get("said")),
+                 "waiting": sum(1 for r in judged.too_new if r.get("said")),
+                 "waiting_done": sum(1 for r in judged.too_new if r.get("said") == "done"),
+                 "first_waiting": min((r["ts"] for r in judged.too_new if r.get("said")), default=None)}
+    for said in ("done", "not_done", "none"):
+        lasted = sum(1 for r in judged.durable if r.get("said") == said)
+        lost = {name: sum(1 for r in recs if r.get("said") == said) for name, recs in fate}
+        out[said] = {"commits": lasted + sum(lost.values()), "did_not_last": sum(lost.values()), **lost}
+    return out
 
 
 def reverted_shas(repo: str, since: float) -> set[str]:
@@ -90,33 +111,29 @@ def judge(ledger: dict[str, dict], now: float | None = None) -> Judged:
             result.unreadable.extend(recs)
             continue
         own = {c.sha: c for c in commits}
+        moves = Moves()
         for rec in recs:
             status = statuses.get(rec["sha"])
             if rec["sha"] in reverts:
                 result.reverted.append(rec)
             elif status is None or not status.is_kept:
                 result.not_kept.append(rec)
-            elif _reworked(own.get(rec["sha"]), later):
+            elif _reworked(own.get(rec["sha"]), later, moves):
                 result.reworked.append(rec)
             else:
                 result.durable.append(rec)
     return result
 
 
-def _reworked(commit, later) -> bool:
+def _reworked(commit, later, moves: Moves | None = None) -> bool:
     if commit is None:
         return False
     added = {p: lines for p, lines in commit.added.items() if lines}
     total = sum(len(v) for v in added.values())
     if total == 0:
         return False
-    gone = set()
-    for c in later:
-        if c.sha == commit.sha or not (commit.ts < c.ts <= commit.ts + MATURE_AFTER):
-            continue
-        for path, lines in added.items():
-            gone |= {(path, l) for l in lines & c.removed.get(path, set())}
-    return len(gone) / total >= REWORK_SHARE
+    gone = sum(1 for _ in deletions(added, commit.ts, later, MATURE_AFTER, moves))
+    return gone / total >= REWORK_SHARE
 
 
 def day(ts: float) -> str:

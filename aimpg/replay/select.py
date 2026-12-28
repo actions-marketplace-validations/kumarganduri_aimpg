@@ -24,10 +24,12 @@ from aimpg.replay.workspace import TEST_FILE, Commit, Layout, Precheck, Workspac
 MIN_WORDS = 6
 
 
-def candidates(repo: str, since: float, cutoff: float, *, any_author: bool = False) -> tuple[list[Commit], dict[str, int]]:
+def candidates(repo: str, since: float, cutoff: float, *, any_author: bool = False,
+               exclude: frozenset[str] | set[str] = frozenset()) -> tuple[list[Commit], dict[str, int]]:
     """Cheap filters (no installs, no test runs). Returns (commits oldest first, skip counts by reason).
 
     any_author: include everyone's commits (studies on public repos); by default only yours.
+    exclude: commit ids to leave out (a study that must not reuse an earlier study's tasks).
     """
     me = user_email(repo)
     skipped: dict[str, int] = {}
@@ -39,7 +41,9 @@ def candidates(repo: str, since: float, cutoff: float, *, any_author: bool = Fal
     for c in load_commits(repo, since, reflog=False):
         tests = sorted(f for f in c.files if TEST_FILE.search(f))
         code = sorted(f for f in c.files if not TEST_FILE.search(f))
-        if not any_author and c.author_email != me:
+        if c.sha in exclude:
+            skip("used in an earlier study")
+        elif not any_author and c.author_email != me:
             skip("not yours")
         elif c.ts < cutoff or _authored(repo, c.sha) < cutoff:  # c.ts is the committer date; a rebase renews only that
             skip("before model training cutoff")
@@ -53,19 +57,46 @@ def candidates(repo: str, since: float, cutoff: float, *, any_author: bool = Fal
             elif len(subject.split()) + len(body.split()) < MIN_WORDS:
                 skip("message too short")
             else:
-                out.append(Commit(repo, c.sha, parents[0], subject, body, tests, code, ts=c.ts))
+                out.append(Commit(repo, c.sha, parents[0], subject, body, tests, code, ts=c.ts,
+                                  code_lines=workspace.code_lines(repo, parents[0], c.sha)))
     out.sort(key=lambda c: c.ts)  # oldest first, so "the first N after the cutoff" is well defined
     return out, skipped
 
 
-def manifest(cutoff: str, any_author: bool, candidates_: list[Commit], qualified: list[Commit]) -> dict:
-    """What a study commits to: every candidate in order and which qualified, so cherry-picking would show."""
+def manifest(cutoff: str, any_author: bool, candidates_: list[Commit], qualified: list[Commit],
+             not_checked: list[Commit] | None = None) -> dict:
+    """What a study commits to: every candidate in order and which qualified, so cherry-picking would show.
+
+    not_checked: candidates passed over without a test run, because enough single-file commits had
+    already qualified and only multi-file ones were still wanted."""
     import hashlib
 
     shas = [c.sha for c in candidates_]
-    return {"cutoff": cutoff, "any_author": any_author, "candidates": shas,
-            "candidates_sha256": hashlib.sha256("\n".join(shas).encode()).hexdigest(),
-            "qualified": [c.sha for c in qualified]}
+    out = {"cutoff": cutoff, "any_author": any_author, "candidates": shas,
+           "candidates_sha256": hashlib.sha256("\n".join(shas).encode()).hexdigest(),
+           "qualified": [c.sha for c in qualified]}
+    if not_checked:
+        out["not_checked_single_file"] = [c.sha for c in not_checked]
+    return out
+
+
+def is_multi_file(commit: Commit) -> bool:
+    """The difficulty rule a study fixes before any run: did the original commit change two or more
+    non-test files? It uses only the commit, never a model's result."""
+    return len(commit.code_files) >= 2
+
+
+def pick(commits: list[Commit], n: int, multi_min: int = 0) -> list[Commit]:
+    """The n commits a study runs, from a repo's qualifying commits (oldest first).
+
+    With multi_min = 0 these are simply the first n. Otherwise the first `multi_min` multi-file
+    commits are taken (or as many as there are), and the remaining places go to the earliest other
+    commits. The result is in date order."""
+    multi = [c for c in commits if is_multi_file(c)][:max(0, min(multi_min, n))]
+    taken = {c.sha for c in multi}
+    rest = [c for c in commits if c.sha not in taken][:n - len(multi)]
+    taken |= {c.sha for c in rest}
+    return [c for c in commits if c.sha in taken]
 
 
 def commit_at(repo: str, sha: str) -> Commit:
@@ -81,7 +112,8 @@ def commit_at(repo: str, sha: str) -> Commit:
     subject, body = _message(repo, sha)
     ts = float(workspace.git(repo, "log", "-1", "--format=%ct", "--end-of-options", sha).decode().strip())
     tests = sorted(f for f in files if TEST_FILE.search(f))
-    return Commit(repo, sha, parents[0], subject, body, tests, sorted(set(files) - set(tests)), ts=ts)
+    return Commit(repo, sha, parents[0], subject, body, tests, sorted(set(files) - set(tests)), ts=ts,
+                  code_lines=workspace.code_lines(repo, parents[0], sha))
 
 
 def _authored(repo: str, sha: str) -> float:

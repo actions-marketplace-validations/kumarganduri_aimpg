@@ -214,7 +214,7 @@ def compute_baseline() -> dict:
     all_energies = task_energy(attribution.tasks)
     from aimpg import ledger
 
-    ledger.record(all_energies)  # the daily refresh also keeps the history growing
+    ledger.record(all_energies, since=now - 30 * 86400)  # the daily refresh also keeps the history growing
     energies = [e for e in all_energies if e.task.requests]
     kept = [e for e in energies if e.task.status in KEPT]
     pool = kept if len(kept) >= 5 else energies
@@ -264,6 +264,9 @@ def status_line(data: dict, state: SessionState, usual: float | None) -> str:
     five = ((data.get("rate_limits") or {}).get("five_hour") or {}).get("used_percentage")
     if isinstance(five, (int, float)):
         parts.append(f"5h {five:.0f}%")
+    week = ((data.get("rate_limits") or {}).get("seven_day") or {}).get("used_percentage")
+    if isinstance(week, (int, float)):
+        parts.append(f"week {week:.0f}%")
     return "⚡ " + " · ".join(parts)
 
 
@@ -277,6 +280,44 @@ def _read_stdin_json() -> dict:
     except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def limits_path() -> Path:
+    return LIVE_DIR / "limits.jsonl"
+
+
+def record_limits(data: dict, now: float | None = None) -> None:
+    """Save the plan-limit percentages Claude Code shows its status line: they are in no log, and `aimpg limits` needs them.
+    Percentages and reset times only. Idle sessions repeat old numbers, so one already saved in the last hour is not saved again."""
+    limits = data.get("rate_limits")
+    if not isinstance(limits, dict):
+        return
+    path = limits_path()
+    now = now or time.time()
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - 8192))
+            text = f.read().decode(errors="replace")
+    except OSError:
+        text = ""
+    tail, saved = text.splitlines(), set()
+    for line in tail:
+        try:
+            row = json.loads(line)
+            if row["ts"] > now - 3600:
+                saved.add((row["window"], row["used"], row["resets"]))
+        except (ValueError, KeyError, TypeError):  # the first line of the tail can be cut in half
+            continue
+    new = ""
+    for window in ("five_hour", "seven_day"):
+        w = limits.get(window)
+        used, resets = (w.get("used_percentage"), w.get("resets_at")) if isinstance(w, dict) else (None, None)
+        if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (used, resets)) and (window, used, resets) not in saved:
+            new += json.dumps({"ts": round(now, 1), "window": window, "used": used, "resets": resets}) + "\n"
+    if new:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(("\n" if text and not text.endswith("\n") else "") + new)  # a line cut short by a crash must not swallow this one
 
 
 def run_statusline(previous: str | None = None) -> int:
@@ -295,10 +336,17 @@ def run_statusline(previous: str | None = None) -> int:
                 out.append(prev.stdout.rstrip("\n"))
         except (subprocess.TimeoutExpired, OSError):
             pass
+    try:
+        record_limits(data)
+    except OSError:  # a full or read-only disk must not cost the user their status line
+        pass
     session, transcript = data.get("session_id"), data.get("transcript_path")
     if session and transcript:
         state = update(SessionState.load(session), Path(transcript))
-        state.save(session)
+        try:
+            state.save(session)
+        except OSError:
+            pass
         out.append(status_line(data, state, read_baseline()))
     print("\n".join(out))
     return 0

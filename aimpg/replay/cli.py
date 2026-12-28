@@ -127,14 +127,22 @@ def _unsandboxable() -> bool:
 def _select(repo: Path, args) -> int:
     cutoff = datetime.strptime(args.cutoff, "%Y-%m-%d").timestamp()
     any_author = getattr(args, "any_author", False)
-    commits, skipped = select.candidates(str(repo), time.time() - args.days * DAY, cutoff, any_author=any_author)
+    commits, skipped = select.candidates(str(repo), time.time() - args.days * DAY, cutoff, any_author=any_author,
+                                         exclude=frozenset(getattr(args, "exclude", ()) or ()))
     print(f"{len(commits)} candidates after cheap filters; skipped: {skipped or 'none'}")
     layout = Layout(secure_root())
     good, setup_failures = [], 0
+    multi_min = getattr(args, "multi_min", 0)  # a study can ask for this many multi-file commits among them
+    not_checked, last_seen = [], None
     with AllowlistProxy() as proxy:
         for c in commits:
-            if len(good) >= args.max:
+            enough_multi = sum(select.is_multi_file(g) for g in good) >= multi_min
+            if len(good) >= args.max and enough_multi:
                 break
+            last_seen = c
+            if len(good) >= args.max and not select.is_multi_file(c):
+                not_checked.append(c)  # only multi-file commits are still wanted; listed in the manifest
+                continue
             check = select.precheck(c, layout, proxy)
             mark = "✓" if check.ok else "✗"
             print(f"  {mark} {c.sha[:8]} {c.subject[:60]:<60} {'' if check.ok else check.reason}")
@@ -145,11 +153,19 @@ def _select(repo: Path, args) -> int:
                 if setup_failures >= SETUP_GIVE_UP:
                     print(f"  The first {SETUP_GIVE_UP} commits all fail to install here: giving up on this repo.")
                     break
-    out = _state(repo) / "selected.jsonl"
+    out = (getattr(args, "state_dir", None) or _state(repo)) / "selected.jsonl"  # a study can keep its own selection
+    out.parent.mkdir(parents=True, exist_ok=True)
     select.save(good, out)
-    checked = commits[: commits.index(good[-1]) + 1] if good else commits
-    (out.with_name("selected.manifest.json")).write_text(json.dumps(select.manifest(args.cutoff, any_author, checked, good), indent=1))
+    if multi_min:  # every candidate looked at, including the ones after the last qualifying commit
+        checked = commits[: commits.index(last_seen) + 1] if last_seen is not None else commits
+    else:
+        checked = commits[: commits.index(good[-1]) + 1] if good else commits
+    (out.with_name("selected.manifest.json")).write_text(json.dumps(
+        select.manifest(args.cutoff, any_author, checked, good, not_checked), indent=1))
     print(f"\n{len(good)} replayable commits saved to {out}")
+    if not good:
+        print("A commit can be replayed when it changes both code and tests, and its tests fail without the code. To find some:\n"
+              f"  look further back with --days {args.days * 2}, count everyone's commits with --any-author, or try a repo with more tests.")
     return 0 if good else 1
 
 

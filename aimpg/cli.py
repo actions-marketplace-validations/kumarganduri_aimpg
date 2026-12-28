@@ -1,15 +1,38 @@
-"""aimpg: energy receipts for AI coding.
+"""aimpg: miles per gallon for AI coding. It reads what is on your machine; nothing is uploaded unless a command says so.
 
-    report    the fuel receipt for your Claude Code usage, with measured tips
-    pr        AI energy + cost of the current branch's commits (markdown; --post to the PR)
-    export    one CSV row per AI-assisted commit, for teams and sustainability reports
-    replay    compare agent setups and models on your own past commits
-    live      install/uninstall the live status line + post-commit note in Claude Code
+  your AI usage (reads the Claude Code, Codex or Cursor usage on this machine)
+    report    what your AI coding cost, how much of it lasted, and what would have saved the most
+    price     what each file and function cost to write, and what the code you threw away cost
+    limits    how much work 1% of your Codex or Claude plan limit buys, and whether that changed
+    live      a status line and a cost note after each commit, inside Claude Code (install / uninstall)
+
+  any git repo (reads git history only)
+    repo      do commits labelled as AI-written last as long as the rest?
+    where     which folders have AI-labelled commits reworked most, and which commits lost the most?
+    rules     did changing CLAUDE.md / AGENTS.md change how long AI-labelled commits last?
+    credits   how many commits say AI helped, and did a rule change alter that?
+    year      your year of coding with AI, with a card to share
+
+  test a setup on your own past commits (paid runs ask first)
+    replay    compare models and agent setups; start with: replay select .
+    verify    check an efficiency claim
+    defaults  turn that evidence into the repo's default Claude Code model
+    submit    share a verify record on the public scoreboard
+
+  teams and reports
+    pr        AI cost and energy of this branch's commits, as a pull request comment
+    notes     share your AI cost per commit with your team, as git notes
+    team      team numbers from those notes (used by the GitHub Action)
+    export    one CSV row per AI-assisted commit
+    sci       carbon intensity in the GSF SCI for AI format
+
+  Options for one command: aimpg COMMAND --help
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
 import sys
 import time
 from pathlib import Path
@@ -84,8 +107,58 @@ def _demo(args) -> int:
     return 0
 
 
+START = """aimpg: miles per gallon for AI coding. Everything runs on your machine; nothing is uploaded.
+
+  Try one of these first:
+
+    {aimpg} report --demo   a sample receipt, from made-up data
+    {aimpg} report          what your AI coding cost, and how much of it lasted (reads Claude Code and Codex logs)
+    {aimpg} repo            in a git repo: does AI-labelled code last as long as the rest?
+    {aimpg} year ~/code     your year of coding with AI, with a card to share
+
+  All commands: {aimpg} --help
+"""
+
+
+def _called_as() -> str:
+    """How to type the command again: uvx runs from a cached folder that is not on the PATH."""
+    return "uvx aimpg" if "archive-v" in sys.prefix or "environments-v" in sys.prefix else "aimpg"
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="aimpg", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    """Run a command. An ordinary mistake (a missing file, a folder that is not a repo) gets one line, not a traceback."""
+    import json
+    import os
+
+    from aimpg.gitkept import GitError
+    from aimpg.repo import NotARepo
+
+    if not (sys.argv[1:] if argv is None else argv):
+        print(START.format(aimpg=_called_as()), end="")
+        return 0
+    if os.environ.get("AIMPG_DEBUG"):  # show the traceback
+        return _main(argv)
+    try:
+        code = _main(argv)
+        sys.stdout.flush()  # here, so that a closed pipe is noticed inside the try
+        return code
+    except BrokenPipeError:  # `aimpg repo | head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+    except json.JSONDecodeError as exc:
+        why = f"that file is not valid JSON ({exc})"
+    except (GitError, NotARepo) as exc:
+        why = str(exc).strip().splitlines()[-1] if str(exc).strip() else "git failed"
+    except OSError as exc:
+        if exc.filename is None:
+            raise
+        why = f"{exc.strerror}: {exc.filename}"
+    print(f"aimpg: {why}", file=sys.stderr)
+    return 1
+
+
+def _main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="aimpg", description=inspect.cleandoc(__doc__), formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"aimpg {_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
     report_p = sub.add_parser("report", help="print the energy receipt")
@@ -134,6 +207,21 @@ def main(argv: list[str] | None = None) -> int:
     hook = sub.add_parser("hook")  # called by Claude Code
     hook.add_argument("event", choices=("post-commit",))
 
+    from aimpg import credits as credits_mod
+    from aimpg import limits as limits_mod
+    from aimpg import price as price_mod
+    from aimpg import repo as repo_mod
+    from aimpg import rules as rules_mod
+    from aimpg import where as where_mod
+    from aimpg import year as year_mod
+
+    price_mod.add_parser(sub)
+    limits_mod.add_parser(sub)
+    repo_mod.add_parser(sub)
+    rules_mod.add_parser(sub)
+    where_mod.add_parser(sub)
+    credits_mod.add_parser(sub)
+    year_mod.add_parser(sub)
     replay_cli.add_parser(sub)
     verify_mod.add_parser(sub)
     scoreboard_mod.add_parsers(sub)
@@ -141,8 +229,23 @@ def main(argv: list[str] | None = None) -> int:
     from aimpg.replay import study_cli
 
     study_cli.add_parser(sub)
-    sub.metavar = "{" + ",".join(a.dest for a in sub._choices_actions) + "}"  # the public commands only
+    sub.metavar = "COMMAND"
+    sub._choices_actions.clear()  # the grouped list above is the list; argparse would print a second one
     args = parser.parse_args(argv)
+    if args.command == "price":
+        return price_mod.main(args)
+    if args.command == "limits":
+        return limits_mod.main(args)
+    if args.command == "repo":
+        return repo_mod.main(args)
+    if args.command == "rules":
+        return rules_mod.main(args)
+    if args.command == "where":
+        return where_mod.main(args)
+    if args.command == "credits":
+        return credits_mod.main(args)
+    if args.command == "year":
+        return year_mod.main(args)
     if args.command == "replay":
         return replay_cli.main(args)
     if args.command == "verify":
@@ -210,8 +313,9 @@ def main(argv: list[str] | None = None) -> int:
               "  Logs somewhere else?  aimpg report --logs DIR   or   aimpg report --codex-logs DIR\n"
               "  Using Cursor?         export usage from cursor.com/dashboard, then: aimpg report --cursor-usage FILE.csv\n"
               "  Just looking?         aimpg report --demo   (a sample receipt from made-up data)\n"
+              "  No logs, but a repo?  aimpg repo   or   aimpg year ~/code   (they read git history only)\n"
               f"  No logs yet?          see what each model costs per solved task on real commits: {REPORT_URL}")
-        return 0
+        return 0 if args.command == "report" else 1  # nothing was exported, noted or measured: a script should notice
     for path in args.cursor_usage:
         if not path.expanduser().is_file():
             print(f"Cursor export not found: {path}")
@@ -268,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sci":
         from aimpg import sci
 
-        ledger.record(task_energy(attribution.tasks), ledger.LEDGER)
+        ledger.record(task_energy(attribution.tasks), ledger.LEDGER, since)
         judged = durable.judge(ledger.load(ledger.LEDGER), now)
         in_window = [r for r in parsed.requests if r.ts >= since]
         result = sci.compute(in_window, len(attribution.tasks), judged,
@@ -280,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # LEDGER passed explicitly: the defaults are bound at import, so a patched LEDGER (tests) would be ignored
-    ledger.record(task_energy(attribution.tasks), ledger.LEDGER)
+    ledger.record(task_energy(attribution.tasks), ledger.LEDGER, since)
     judged = durable.judge(ledger.load(ledger.LEDGER), now)
     sys.stdout.write(render(parsed, attribution, since, now, judged))
     if args.share:
